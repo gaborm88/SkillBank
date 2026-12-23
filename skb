@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""skb - keep agent skills in a bank, load them only where you need them."""
+import argparse, curses, difflib, hashlib, io, json, os, re, shutil
+import subprocess, sys, tarfile, tempfile, textwrap
+from pathlib import Path
+
+if sys.version_info < (3, 12):
+    sys.exit("skb needs Python 3.12 or newer")
+
+BANK = Path(os.environ.get("SKB_HOME", "~/skill-bank")).expanduser().resolve()
+CACHE = Path(os.environ.get("SKB_CACHE", "~/.cache/skb")).expanduser()
+DB = BANK / "bank.json"
+REF = "refs/heads/skb-latest"
+JUNK = {"__pycache__", ".DS_Store", ".git"}
+NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+
+
+class Error(Exception):
+    pass
+
+
+def git(*args, cwd=None, raw=False):
+    p = subprocess.run(["git", *map(str, args)], cwd=cwd, capture_output=True,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if p.returncode:
+        raise Error(f"git {args[0]}: {p.stderr.decode(errors='replace').strip()}")
+    return p.stdout if raw else p.stdout.decode(errors="replace").strip()
+
+
+def try_git(*args, cwd=None):
+    try:
+        return git(*args, cwd=cwd)
+    except Error:
+        return None
+
+
+# ---------- bank ----------
+
+def read_db():
+    db = json.loads(DB.read_text()) if DB.exists() else {}
+    return {"skills": db.get("skills", {}), "repos": db.get("repos", {})}
+
+
+def write_db(db):
+    BANK.mkdir(parents=True, exist_ok=True)
+    tmp = DB.with_suffix(".tmp")
+    tmp.write_text(json.dumps(db, indent=2, sort_keys=True) + "\n")
+    tmp.replace(DB)
+
+
+def bank_skills():
+    return sorted(str(p.parent.relative_to(BANK)) for p in BANK.glob("*/*/SKILL.md"))
+
+
+def select(names):
+    """Resolve 'family', 'family/skill' or an unambiguous 'skill'."""
+    have, out = bank_skills(), []
+    for n in names:
+        hit = ([s for s in have if s == n] or
+               [s for s in have if s.split("/")[0] == n] or
+               [s for s in have if s.split("/")[1] == n])
+        if not hit:
+            raise Error(f"not in the bank: {n}")
+        if "/" not in n and len({s.split("/")[0] for s in hit}) > 1:
+            raise Error(f"{n} is ambiguous: {', '.join(hit)}")
+        out += [s for s in hit if s not in out]
+    return out
+
+
+def description(path):
+    text = (path / "SKILL.md").read_text(errors="replace")
+    m = re.match(r"---\s*\n(.*?)\n---", text, re.S)
+    d = re.search(r"^description:[ \t]*(.*(?:\n[ \t]+.*)*)", m.group(1), re.M) if m else None
+    return re.sub(r"\s+", " ", re.sub(r"^[>|][+-]?\s", "", d.group(1))).strip(" \"'") if d else ""
+
+
+def files(root):
+    return {str(p.relative_to(root)): p for p in sorted(root.rglob("*"))
+            if (p.is_symlink() or p.is_file()) and not JUNK & set(p.relative_to(root).parts)}
+
+
+def digest(root):
+    h = hashlib.sha256()
+    for rel, p in files(root).items():
+        body = os.readlink(p).encode() if p.is_symlink() else p.read_bytes()
+        h.update(f"{rel}\0{len(body)}\0".encode() + body)
+    return h.hexdigest()
+
+
+# ---------- upstream ----------
+
+def mirror(url, fetch=False):
+    d = CACHE / hashlib.sha256(url.encode()).hexdigest()[:20]
+    if not d.exists():
+        CACHE.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(dir=CACHE))
+        try:
+            git("clone", "--bare", "--quiet", "--", url, tmp / "r")
+            (tmp / "r").rename(d)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        fetch = True
+    if fetch:
+        git("fetch", "--quiet", "origin", f"+HEAD:{REF}", cwd=d)
+    return d
+
+
+def tree(repo, commit, path):
+    return try_git("rev-parse", "--verify", "--quiet",
+                   f"{commit}:{path}" if path else f"{commit}^{{tree}}", cwd=repo)
+
+
+def export(repo, commit, path, dest):
+    data = git("archive", "--format=tar", f"{commit}:{path}" if path else commit,
+               cwd=repo, raw=True)
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        t.extractall(dest, filter="data")  # refuses links and paths that escape dest
+
+
+def status(skill, db):
+    """Return a set drawn from: local, customized, outdated, gone, unchecked."""
+    e = db["skills"].get(skill)
+    if not e:
+        return {"local"}
+    out = set()
+    if digest(BANK / skill) != e["hash"]:
+        out.add("customized")
+    d = CACHE / hashlib.sha256(e["source"].encode()).hexdigest()[:20]
+    if not d.exists():
+        out.add("unchecked")
+    else:
+        t = tree(d, REF, e["path"])
+        if t is None:
+            out.add("gone")
+        elif t != e["tree"]:
+            out.add("outdated")
+    return out
+
+
+def check(db):
+    errors = []
+    for url in sorted({e["source"] for e in db["skills"].values()}):
+        try:
+            mirror(url, fetch=True)
+        except Error as x:
+            errors.append(f"{url}: {x}")
+    return errors
+
+
+def install(repo, commit, path, dest):
+    """Swap dest for the upstream copy, only once the new copy is complete."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(dir=BANK, prefix=".tmp-"))
+    try:
+        (tmp / "new").mkdir()
+        export(repo, commit, path, tmp / "new")
+        if dest.exists():
+            dest.rename(tmp / "old")
+        (tmp / "new").rename(dest)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def update(skill, db, force=False):
+    e = db["skills"].get(skill)
+    if not e:
+        return "local, no upstream"
+    st = status(skill, db)
+    if "gone" in st:
+        return "removed upstream, kept your copy"
+    if "customized" in st and not force:
+        return f"customized, skipped (see: skb diff {skill}; --force discards your edits)"
+    repo = mirror(e["source"])
+    if not force and "outdated" not in status(skill, db):
+        return "up to date"
+    commit = git("rev-parse", REF, cwd=repo)
+    install(repo, commit, e["path"], BANK / skill)
+    e.update(commit=commit, tree=tree(repo, commit, e["path"]), hash=digest(BANK / skill))
+    write_db(db)
+    return "updated"
+
+
+def diff(skill, db):
+    e = db["skills"].get(skill)
+    if not e:
+        return "local skill, nothing to compare with\n"
+    with tempfile.TemporaryDirectory() as t:
+        export(mirror(e["source"]), e["commit"], e["path"], t)
+        old, new, out = files(Path(t)), files(BANK / skill), []
+
+        def lines(p):
+            if p is None:
+                return []
+            if p.is_symlink():
+                return [f"link to {os.readlink(p)}\n"]
+            return p.read_text(errors="replace").splitlines(True)
+        for f in sorted(old.keys() | new.keys()):
+            out += difflib.unified_diff(lines(old.get(f)), lines(new.get(f)),
+                                        f"original/{f}", f"yours/{f}")
+    return "".join(x if x.endswith("\n") else x + "\n" for x in out) or "no customizations\n"
+
+
+# ---------- project ----------
+
+def project():
+    return Path(try_git("rev-parse", "--show-toplevel") or os.getcwd()).resolve()
+
+
+def repo_key(root):
+    url = try_git("remote", "get-url", "origin", cwd=root)
+    if not url:
+        return None
+    url = re.sub(r"^[a-z+]+://", "", url)
+    url = re.sub(r"^[^@/]+@", "", url)  # never store credentials
+    return re.sub(r"\.git/?$", "", re.sub(r"^([^/:]+):(?!\d)", r"\1/", url)).lower()
+
+
+def skills_dir(root):
+    d = root / ".claude" / "skills"
+    if d.exists() and BANK in (d.resolve(), *d.resolve().parents):
+        raise Error(f"{d} is inside the bank")
+    return d
+
+
+def loaded(root):
+    out = {}
+    d = root / ".claude" / "skills"
+    for p in d.iterdir() if d.is_dir() else ():
+        if p.is_symlink():
+            target = Path(os.path.normpath(d / os.readlink(p)))
+            if BANK in target.parents:
+                out[str(target.relative_to(BANK))] = p
+    return out
+
+
+def set_excluded(root, name, on):
+    """Hide the link from git status. The exclude file is shared by all worktrees."""
+    f = try_git("rev-parse", "--path-format=absolute", "--git-path", "info/exclude", cwd=root)
+    if not f:
+        return
+    if not on:
+        trees = (try_git("worktree", "list", "--porcelain", cwd=root) or "").splitlines()
+        if any(os.path.islink(Path(l[9:]) / ".claude/skills" / name)
+               for l in trees if l.startswith("worktree ")):
+            return
+    f, pair = Path(f), [f"# skb: {name}", f"/.claude/skills/{name}"]
+    old = f.read_text().splitlines() if f.exists() else []
+    new, i = [], 0
+    while i < len(old):
+        if old[i:i + 2] == pair:
+            i += 2
+        else:
+            new.append(old[i])
+            i += 1
+    if on:
+        new += pair
+    if new != old:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("\n".join(new) + "\n" if new else "")
+
+
+def load(skill, root):
+    d = skills_dir(root)
+    link = d / skill.split("/")[1]
+    if skill in loaded(root):
+        return "already loaded"
+    if link.is_symlink() or link.exists():
+        raise Error(f"{link} already exists, not replacing it")
+    d.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(BANK / skill, target_is_directory=True)
+    set_excluded(root, link.name, True)
+    return "loaded"
+
+
+def unload(skill, root):
+    link = loaded(root).get(skill)
+    if not link:
+        return "not loaded"
+    link.unlink()
+    set_excluded(root, link.name, False)
+    return "unloaded"
+
+
+# ---------- commands ----------
+
+EMPTY = "your bank is empty; add skills with: skb add <folder|owner/repo|GitHub link> [family]"
+
+
+def cmd_add(a):
+    local, sub = Path(a.source).expanduser(), None
+    if local.is_dir():
+        repo, base = None, local.resolve()
+        found = [p.parent for p in base.rglob("SKILL.md") if not JUNK & set(p.parts)]
+        paths = [str(p.relative_to(base)) for p in found]
+        paths = ["" if p == "." else p for p in paths]
+        fallback = base.name
+    else:
+        url = a.source
+        page = re.match(r"(https://github\.com/[^/]+/[^/]+)/(?:tree|blob)/([^/]+)/?(.*)", url)
+        if page:  # a link copied from the browser
+            url, branch, sub = page.groups()
+            sub = re.sub(r"(^|/)SKILL\.md$", "", sub.rstrip("/"))
+        if re.fullmatch(r"[\w.-]+/[\w.-]+", url):
+            url = f"https://github.com/{url}"
+        repo = mirror(url, fetch=True)
+        if page:
+            main = git("ls-remote", "--symref", "origin", "HEAD", cwd=repo)
+            if f"refs/heads/{branch}\t" not in main:
+                raise Error(f"only the default branch is supported, not {branch}")
+        listing = git("ls-tree", "-r", "-z", "--name-only", REF, cwd=repo).split("\0")
+        paths = [os.path.dirname(p) for p in listing if os.path.basename(p) == "SKILL.md"]
+        fallback = re.sub(r"\.git$", "", url.rstrip("/").split("/")[-1])
+    paths = sorted(p for p in paths
+                   if not any(q != p and (q == "" or p.startswith(q + "/")) for q in paths))
+    if sub:
+        paths = [p for p in paths if p == sub or p.startswith(sub + "/")]
+    family = a.family or fallback
+    if not NAME.match(family):
+        raise Error(f"bad family name: {family}")
+    named = [(os.path.basename(p) or fallback, p) for p in paths]
+    if a.skill:
+        named = [(n, p) for n, p in named if n in a.skill or p in a.skill]
+    if a.list:
+        print("\n".join(f"{n}\t{p or '.'}" for n, p in named))
+        return
+    if not named:
+        raise Error("no matching SKILL.md found")
+    names = [n for n, _ in named]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise Error(f"several skills share a name ({', '.join(dup)}); "
+                    "pick by path with --skill (see --list)")
+    db, taken = read_db(), [n for n in names if (BANK / family / n).exists()]
+    if taken:
+        print(f"already in {family}, left alone: {', '.join(taken)}")
+        named = [(n, p) for n, p in named if n not in taken]
+    BANK.mkdir(parents=True, exist_ok=True)
+    for n, p in named:
+        if not NAME.match(n):
+            print(f"skipped, unsupported name: {n!r}")
+            continue
+        dest, key = BANK / family / n, f"{family}/{n}"
+        if repo is None:
+            shutil.copytree(base / p, dest, symlinks=True, ignore=shutil.ignore_patterns(*JUNK))
+        else:
+            commit = git("rev-parse", REF, cwd=repo)
+            install(repo, commit, p, dest)
+            db["skills"][key] = {"source": url, "path": p, "commit": commit,
+                                 "tree": tree(repo, commit, p), "hash": digest(dest)}
+            write_db(db)
+        print(f"added {key}")
+    if named:
+        print(f"load it with: skb load {family}")
+
+
+def cmd_remove(a):
+    db, chosen = read_db(), select(a.names)
+    for s in chosen:
+        st = status(s, db)
+        note = " (no upstream, this is the only copy skb knows)" if "local" in st else \
+            " (your edits will be lost)" if "customized" in st else ""
+        print(f"{s}{note}")
+    if not a.yes:
+        if not sys.stdin.isatty():
+            raise Error("not removed; add --yes to confirm")
+        if input("Delete from the bank? [y/N] ").strip().lower() != "y":
+            print("nothing removed")
+            return
+    for s in chosen:
+        unload(s, project())
+        shutil.rmtree(BANK / s)
+        if not any((BANK / s).parent.iterdir()):
+            (BANK / s).parent.rmdir()
+        db["skills"].pop(s, None)
+        write_db(db)
+        print(f"removed {s}")
+
+
+def cmd_list(a):
+    db, on = read_db(), loaded(project())
+    if not bank_skills():
+        print(EMPTY)
+    for s in bank_skills():
+        print(f"{'*' if s in on else ' '} {s:<42} {', '.join(sorted(status(s, db))) or 'ok'}")
+
+
+def cmd_load(a):
+    root, names = project(), a.names
+    if not names:
+        names = read_db()["repos"].get(repo_key(root) or "", [])
+        if not names:
+            raise Error("no defaults for this repo yet. Load by name (skb load <family>), "
+                        "or set defaults (skb default <family>...)")
+    failed = False
+    for s in select(names):
+        try:
+            print(f"{s}: {load(s, root)}")
+        except Error as x:
+            failed = True
+            print(f"{s}: {x}", file=sys.stderr)
+    return int(failed)
+
+
+def cmd_unload(a):
+    root = project()
+    for s in select(a.names) if a.names else sorted(loaded(root)):
+        print(f"{s}: {unload(s, root)}")
+
+
+def cmd_default(a):
+    key, db = repo_key(project()), read_db()
+    if not key:
+        raise Error("this directory has no git remote named origin")
+    if a.clear:
+        db["repos"].pop(key, None)
+        write_db(db)
+    elif a.names:
+        select(a.names)
+        db["repos"][key] = a.names
+        write_db(db)
+    print(f"{key}: {', '.join(db['repos'].get(key, [])) or 'none'}")
+
+
+def cmd_check(a):
+    db = read_db()
+    errors = check(db)
+    for s in bank_skills():
+        st = status(s, db) - {"local"}
+        if st:
+            print(f"{s}: {', '.join(sorted(st))}")
+    if not errors and not any(status(s, db) - {"local"} for s in bank_skills()):
+        print("nothing outdated, nothing customized")
+    for e in errors:
+        print(e, file=sys.stderr)
+    return int(bool(errors))
+
+
+def cmd_update(a):
+    if a.force and not a.names:
+        raise Error("--force needs explicit names")
+    db = read_db()
+    errors = check(db)
+    for s in select(a.names) if a.names else sorted(set(db["skills"]) & set(bank_skills())):
+        print(f"{s}: {update(s, db, a.force)}")
+    for e in errors:
+        print(e, file=sys.stderr)
+    return int(bool(errors))
+
+
+def cmd_diff(a):
+    for s in select(a.names):
+        print(diff(s, read_db()), end="")
+
+
+def cmd_sync(a):
+    has_git = (BANK / ".git").exists()
+    if a.remote and not has_git and not (BANK.exists() and any(BANK.iterdir())):
+        BANK.parent.mkdir(parents=True, exist_ok=True)
+        git("clone", "--quiet", "--", a.remote, BANK)
+        print(f"bank cloned to {BANK}")
+        return
+    if not has_git:
+        if not a.remote:
+            raise Error("first create an empty PRIVATE git repo, then run: skb sync <its URL>")
+        if git("ls-remote", "--", a.remote):
+            raise Error(f"that repo already has content, and so does {BANK}. "
+                        "Move the local bank away, sync again, then re-add what is missing")
+        git("init", "--quiet", BANK)
+    if a.remote:
+        old = try_git("remote", "get-url", "origin", cwd=BANK)
+        if old and old != a.remote:
+            raise Error(f"the bank already syncs with {old}")
+        if not old:
+            git("remote", "add", "origin", a.remote, cwd=BANK)
+    git("add", "-A", cwd=BANK)
+    if git("status", "--porcelain", cwd=BANK):
+        git("commit", "-qm", "Update skill bank", cwd=BANK)
+    if not try_git("remote", cwd=BANK):
+        print("committed locally; to sync, run: skb sync <private repo URL>")
+        return
+    if not try_git("rev-parse", "--verify", "--quiet", "HEAD", cwd=BANK):
+        print("the bank is empty, nothing to sync")
+        return
+    if try_git("rev-parse", "@{upstream}", cwd=BANK):
+        try:
+            git("pull", "--rebase", "--quiet", cwd=BANK)
+        except Error as x:
+            try_git("rebase", "--abort", cwd=BANK)
+            raise Error(f"could not combine with the other computer's changes; your bank is "
+                        f"unchanged. Resolve with git in {BANK}\n{x}")
+    git("push", "--quiet", "-u", "origin", "HEAD", cwd=BANK)
+    print("synced")
+
+
+# ---------- TUI ----------
+
+HELP = "space load  f family  s save as repo defaults  / filter  c check  u update  d diff  q quit"
+
+
+def tui(scr):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_CYAN), 1):
+        curses.init_pair(i, c, -1)
+    root, cur, top, query, msg, typing = project(), 0, 0, "", "", False
+    db = read_db()
+
+    def scan():
+        return [(s, description(BANK / s), status(s, db)) for s in bank_skills()]
+    rows = scan()
+
+    def put(y, x, text, attr=0):
+        h, w = scr.getmaxyx()
+        if 0 <= y < h and x < w - 1:
+            scr.addnstr(y, x, text, w - 1 - x, attr)
+
+    while True:
+        view = [r for r in rows if query.lower() in f"{r[0]} {r[1]}".lower()]
+        cur = max(0, min(cur, len(view) - 1))
+        on, (h, w) = loaded(root), scr.getmaxyx()
+        body = max(1, h - 8)
+        top = min(max(top, cur - body + 1), cur)
+        scr.erase()
+        put(0, 0, f"skill bank  {len(on)}/{len(rows)} loaded in {root}", curses.A_BOLD)
+        for y, (s, _, st) in enumerate(view[top:top + body], 2):
+            sel = curses.A_REVERSE if y - 2 + top == cur else 0
+            put(y, 0, f"[{'x' if s in on else ' '}] {s:<44}",
+                sel | (curses.color_pair(1) if s in on else 0))
+            put(y, 50, ", ".join(sorted(st)),
+                curses.color_pair(2 if st & {"outdated", "gone"} else 3))
+        if view:
+            for i, l in enumerate(textwrap.wrap(view[cur][1], max(10, w - 2))[:3]):
+                put(h - 5 + i, 0, l, curses.A_DIM)
+        else:
+            put(2, 0, "no match" if rows else EMPTY)
+        put(h - 2, 0, f"filter: {query}_  (enter to finish, esc to clear)" if typing else
+            msg or (f"filter: {query}  (esc to clear)" if query else ""))
+        put(h - 1, 0, HELP, curses.A_DIM)
+        scr.refresh()
+        k, msg = scr.getch(), ""
+        try:
+            if k == 27:
+                query, typing = "", False
+            elif typing and k in (10, 13, curses.KEY_ENTER):
+                typing = False
+            elif typing and k in (8, 127, curses.KEY_BACKSPACE):
+                query = query[:-1]
+            elif typing and 32 <= k < 127:
+                query, cur = query + chr(k), 0
+            elif k == ord("q"):
+                return
+            elif k in (curses.KEY_DOWN, ord("j")):
+                cur += 1
+            elif k in (curses.KEY_UP, ord("k")):
+                cur -= 1
+            elif k == curses.KEY_NPAGE:
+                cur += body
+            elif k == curses.KEY_PPAGE:
+                cur -= body
+            elif k == ord("/"):
+                typing = True
+            elif k == ord("c"):
+                put(h - 2, 0, "checking upstream..." + " " * w)
+                scr.refresh()
+                errors = check(db)
+                rows = scan()
+                msg = errors[0].replace("\n", " ") if errors else "checked"
+            elif k == ord("s"):
+                key = repo_key(root)
+                if not key:
+                    raise Error("this directory has no git remote named origin")
+                if not on:
+                    raise Error("load the skills you want first, then press s")
+                db["repos"][key] = sorted(on)
+                write_db(db)
+                msg = f"saved {len(on)} skills for {key}; in a new worktree run: skb load"
+            elif not view:
+                continue
+            elif k == ord(" "):
+                s = view[cur][0]
+                msg = f"{s}: {(unload if s in on else load)(s, root)}"
+            elif k == ord("f"):
+                fam = view[cur][0].split("/")[0]
+                group = [r[0] for r in rows if r[0].split("/")[0] == fam]
+                act = unload if all(s in on for s in group) else load
+                for s in group:
+                    act(s, root)
+                msg = f"{fam}: {act.__name__}ed"
+            elif k == ord("u"):
+                msg = f"{view[cur][0]}: {update(view[cur][0], db)}"
+                rows = scan()
+            elif k == ord("d"):
+                text = diff(view[cur][0], db)
+                curses.endwin()
+                subprocess.run(["less", "-R"], input=text.encode())
+                scr.clear()
+        except Error as x:
+            msg = str(x).replace("\n", " ")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="skb", description=__doc__ + " No command opens the TUI.")
+    sub = p.add_subparsers(dest="cmd")
+
+    def cmd(name, fn, help, names=None):
+        c = sub.add_parser(name, help=help)
+        c.set_defaults(fn=fn)
+        if names:
+            c.add_argument("names", nargs=names, metavar="family|family/skill")
+        return c
+    c = cmd("add", cmd_add, "copy skills into the bank")
+    c.add_argument("source", help="folder, GitHub owner/repo or link, or git URL")
+    c.add_argument("family", nargs="?", help="group name (default: the repo or folder name)")
+    c.add_argument("--skill", action="append", help="only this skill name or path (repeatable)")
+    c.add_argument("--list", action="store_true", help="show what would be added")
+    cmd("remove", cmd_remove, "delete skills from the bank", "+").add_argument(
+        "--yes", action="store_true", help="do not ask")
+    cmd("list", cmd_list, "show the bank; * means loaded here")
+    cmd("load", cmd_load, "load into this worktree (no names: repo defaults)", "*")
+    cmd("unload", cmd_unload, "unload from this worktree (no names: all)", "*")
+    cmd("default", cmd_default, "show or set this repo's defaults", "*").add_argument(
+        "--clear", action="store_true")
+    cmd("check", cmd_check, "fetch upstreams and report outdated or customized skills")
+    cmd("update", cmd_update, "update skills you have not customized", "*").add_argument(
+        "--force", action="store_true", help="discard your edits to the named skills")
+    cmd("diff", cmd_diff, "show your customizations", "+")
+    cmd("sync", cmd_sync, "share the bank between computers through a private git repo").add_argument(
+        "remote", nargs="?", help="repo URL, only needed the first time on each computer")
+    a = p.parse_args(argv)
+    try:
+        return (a.fn(a) if a.cmd else (curses.set_escdelay(25), curses.wrapper(tui))[1]) or 0
+    except (Error, OSError, tarfile.TarError) as x:
+        print(f"skb: {x}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
