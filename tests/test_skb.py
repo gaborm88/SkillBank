@@ -67,6 +67,15 @@ class SkbTest(unittest.TestCase):
         self.git(self.app, "remote", "set-url", "origin", "git@example.com:me/app.git")
         self.assertIn("fam/one: loaded", self.skb("load", cwd=wt))
 
+    def test_bare_load_suits_setup_scripts(self):
+        self.assertIn("nothing loaded", self.skb("load"))
+        self.skb("default", "fam/one", "fam/two")
+        self.skb("remove", "fam/one", "--yes")
+        out = self.skb("load")
+        self.assertIn("skipped, not in the bank: fam/one", out)
+        self.assertIn("fam/two: loaded", out)
+        self.assertIn("already loaded", self.skb("load"))
+
     def test_never_replaces_a_projects_own_skill(self):
         own = self.app / ".claude/skills/one"
         own.mkdir(parents=True)

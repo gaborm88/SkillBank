@@ -1,7 +1,8 @@
-# skb: a skill bank for Claude Code
+# skb: a skill bank for coding agents
 
 Keep every agent skill you like in one place. Load the ones you need into the
-current worktree, even while a session is running. The rest stay out of context.
+current worktree. The rest stay out of context. The bank stores `SKILL.md`
+directories you can use with any agent that supports that skill format.
 
 `skb` is one Python file with no dependencies. It needs Python 3.12+, git, and
 Linux or macOS.
@@ -35,12 +36,31 @@ Linux or macOS.
     skb diff some-skill               # my changes against the original
     skb update                        # update everything I have not customized
 
-Run it in a second terminal and the model is not involved at all. Running
-`! skb load taste` inside Claude Code also works, but adds the command and its
-output to the conversation. A loaded skill costs what any skill costs: its name
-and description in context, and its body when used.
+Run it in a second terminal and the model is not involved at all. You can also
+run it through your agent's shell command feature, but that may add the command
+and its output to the conversation.
 
-If a loaded skill does not show up, run `/reload-skills`.
+## Agent compatibility
+
+The bank is not tied to an agent, but `skb load` currently creates links in
+`.claude/skills/`. Claude Code reads that directory. For other agents, configure
+their skill discovery to include it, or link the skills into the directory they
+expect. `skb` does not automatically load into other agent-specific directories.
+
+Skill discovery, context usage, and reloading depend on the agent. If newly
+loaded skills do not appear, use your agent's reload mechanism or restart the
+session.
+
+## Worktree setup script
+
+Save a set once per repo (`s` in the TUI, or `skb default taste`), then add this
+to the script that prepares a new worktree, run from inside that worktree:
+
+    if command -v skb >/dev/null; then skb load; fi
+
+It is safe to run again, does nothing for repos without a saved set, and is
+skipped for teammates who do not use `skb`. To fix the set in the script itself,
+use `skb load taste` instead. Nothing goes into `~/.claude/skills`.
 
 ## How it works
 

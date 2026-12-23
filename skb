@@ -385,14 +385,20 @@ def cmd_list(a):
 
 
 def cmd_load(a):
-    root, names = project(), a.names
-    if not names:
-        names = read_db()["repos"].get(repo_key(root) or "", [])
-        if not names:
-            raise Error("no defaults for this repo yet. Load by name (skb load <family>), "
-                        "or set defaults (skb default <family>...)")
-    failed = False
-    for s in select(names):
+    root, failed = project(), False
+    if a.names:
+        chosen = select(a.names)
+    else:  # must suit setup scripts: no saved set is fine, a stale name is only a warning
+        saved, chosen = read_db()["repos"].get(repo_key(root) or "", []), []
+        if not saved:
+            print("no saved skills for this repo, nothing loaded. "
+                  "Save some with s in the TUI, or: skb default <family>...")
+        for n in saved:
+            try:
+                chosen += [s for s in select([n]) if s not in chosen]
+            except Error as x:
+                print(f"skipped, {x}", file=sys.stderr)
+    for s in chosen:
         try:
             print(f"{s}: {load(s, root)}")
         except Error as x:
